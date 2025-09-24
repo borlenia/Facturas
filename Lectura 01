@@ -1,0 +1,918 @@
+import os, re, sys, subprocess, unicodedata, shutil, webbrowser, urllib.parse
+from datetime import datetime, date
+
+# PDF
+import pdfplumber
+
+# Tkinter
+import tkinter as tk
+from tkinter import filedialog, scrolledtext
+from tkinter import ttk  # Combobox
+
+# Excel
+from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
+
+# =========================
+#  CONFIGURACIÓN
+# =========================
+DEFAULT_EXCEL_FILE = r"G:/Mi unidad/00 Personal/000___SEGUIMIENTO___2025 - IA.xlsx"
+
+# =========================
+#  PATRONES Y MAPEOS
+# =========================
+date_num = re.compile(r"(?:Fecha de emisión|emitida el)[^\d]*(\d{1,2}[./-]\d{1,2}[./-]\d{4})", re.IGNORECASE)
+date_txt = re.compile(r"(?:Fecha de emisión|emitida el)\s*(\d{1,2}) de ([A-Za-z]+) de (\d{4})", re.IGNORECASE)
+charge_num = re.compile(r"Fecha de cargo[^\d]*(\d{1,2}[./-]\d{1,2}[./-]\d{4})", re.IGNORECASE)
+charge_txt = re.compile(r"Fecha de cargo[:]?[ ]*(\d{1,2}) de ([A-Za-z]+) de (\d{4})", re.IGNORECASE)
+period_num = re.compile(r"(\d{1,2}[./-]\d{1,2}[./-]\d{4})\s*[-–]\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})")
+period_txt = re.compile(r"Periodo de consumo:\s*(\d{1,2}) de ([A-Za-z]+) de (\d{4}) a (\d{1,2}) de ([A-Za-z]+) de (\d{4})", re.IGNORECASE)
+amount_pat = re.compile(r"(?:TOTAL\s+A\s+PAGAR|TOTAL\s+FACTURA|IMPORTE FACTURA)[^\d]*(\d+[.,]\d{2})", re.IGNORECASE)
+
+months = [None,'enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre']
+month_map = {m.capitalize(): i for i, m in enumerate(months) if m}
+dict_floor = {
+    'BESAYA':'BESAYA', 'CINCO VILLAS':'TRETO', 'TANOS':'TANOS', 'INSA':'TANOS',
+    'PENILLA':'LA PENILLA', 'MAZAS':'MAZAS', 'ESCANDON':'ESCANDON', 'ESCANDÓN':'ESCANDON'
+}
+
+# --- Contactos por piso ---
+CONTACTS = {
+    'TANOS':  ('Mike',        '613296040'),
+    'BESAYA': ('Brahim',      '674511783'),
+    'TRETO':  ('Julián',      '638407107'),
+    'MAZAS':  ('Juan Carlos', '641804720'),
+}
+CONTACTS_LIST = [f"{name} ({floor})" for floor, (name, _) in CONTACTS.items()]
+CONTACTS_LIST.sort()
+CONTACTS_LIST.append("Otro...")
+
+data = {}
+
+# =========================
+#  UTILIDADES UI
+# =========================
+def maximize_and_center(window: tk.Tk, min_w=1200, min_h=800):
+    window.minsize(min_w, min_h)
+    try:
+        window.state('zoomed')
+    except Exception:
+        sw = window.winfo_screenwidth()
+        sh = window.winfo_screenheight()
+        x = (sw - min_w) // 2
+        y = (sh - min_h) // 2
+        window.geometry(f"{min_w}x{min_h}+{x}+{y}")
+    try:
+        window.attributes('-zoomed', True)
+    except Exception:
+        pass
+
+# =========================
+#  EXTRACCIÓN PDF
+# =========================
+def extract_text(path):
+    with pdfplumber.open(path) as pdf:
+        return "\n".join(page.extract_text() or "" for page in pdf.pages)
+
+def parse_date(text, txt_pat, num_pat):
+    m = txt_pat.search(text)
+    if m:
+        d, mn, y = m.groups()
+        mi = month_map.get(mn.capitalize())
+        if mi:
+            return datetime(int(y), mi, int(d))
+    m = num_pat.search(text)
+    if m:
+        s = m.group(1)
+        for fmt in ("%d.%m.%Y", "%d/%m/%Y", "%d-%m-%Y"):
+            try:
+                return datetime.strptime(s, fmt)
+            except ValueError:
+                continue
+    return None
+
+def extract_common(text):
+    fe = parse_date(text, date_txt, date_num)
+    fc = parse_date(text, charge_txt, charge_num)
+    flat = re.sub(r"\s+", " ", text)
+    if period_num.search(flat):
+        m = period_num.search(flat)
+        per = f"{m.group(1)} a {m.group(2)}"
+    else:
+        m2 = period_txt.search(text)
+        per = (
+            f"{int(m2.group(1)):02d}/{month_map[m2.group(2).capitalize()]:02d} "
+            f"a {int(m2.group(4)):02d}/{month_map[m2.group(5).capitalize()]:02d}"
+        ) if m2 else None
+    m3 = amount_pat.search(text)
+    amt = m3.group(1).replace(',', '.') if m3 else None
+    return fe, fc, per, amt
+
+def extract_luz(text): return extract_common(text)
+def extract_gas_compartido(text): return extract_common(text)
+
+def extract_gas_treto(text):
+    lines = text.splitlines()
+    fe = fc = per = amt = None
+    for idx, line in enumerate(lines):
+        if 'nº de factura:' in line.lower() and 'fecha límite de pago' in line.lower():
+            if idx + 1 < len(lines):
+                vals = lines[idx+1].split()
+                if len(vals) >= 5:
+                    fe_str, per_start, per_end, fc_str, amt_str = vals[-5:]
+                    try:
+                        fe = datetime.strptime(fe_str, "%d.%m.%Y")
+                    except:
+                        fe = None
+                    per = f"{per_start} a {per_end}"
+                    try:
+                        fc = datetime.strptime(fc_str, "%d.%m.%Y")
+                    except:
+                        fc = None
+                    amt = amt_str.replace(',', '.')
+            break
+    return fe, fc, per, amt
+
+def extract_agua_tb(text):
+    m1 = re.search(r"Fecha de emisión\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})", text)
+    if m1:
+        for fmt in ("%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y"):
+            try:
+                fe = datetime.strptime(m1.group(1), fmt)
+                break
+            except ValueError:
+                fe = None
+    else:
+        fe = None
+
+    cargo_text = re.sub(r"\s+", " ", text.upper())
+    m2 = re.search(
+        r"CARGO RECIBO BANCARIO\s*,?\s*(\d{1,2})\s+DE\s+([A-ZÑ]+)\s+DE\s+(\d{4})",
+        cargo_text, re.IGNORECASE
+    )
+    if m2:
+        d, mn, y = m2.groups()
+        mi = month_map.get(mn.capitalize())
+        fc = datetime(int(y), mi, int(d)) if mi else None
+    else:
+        fc = None
+
+    per = None
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if "LECTURA ANTERIOR" in line.upper():
+            if i + 1 < len(lines):
+                next_line = lines[i + 1]
+                posibles = re.findall(r"(\d{2}[./-]\d{2}[./-]\d{2})(?!\d)", next_line)
+                if len(posibles) >= 2:
+                    per = f"{posibles[0]} a {posibles[1]}"
+            break
+
+    m4 = re.search(r"TOTAL A PAGAR\s*(\d+[.,]\d{2})", text, re.IGNORECASE)
+    amt = m4.group(1).replace(',', '.') if m4 else None
+
+    return fe, fc, per, amt
+
+def extract_agua_treto(text):
+    m = re.search(r"Fecha cobro[:]? *(\d{1,2}[./-]\d{1,2}[./-]\d{4})", text, re.IGNORECASE)
+    if m:
+        raw = m.group(1)
+        fe = fc = None
+        for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y"):
+            try:
+                date_val = datetime.strptime(raw, fmt)
+                fe = fc = date_val
+                break
+            except ValueError:
+                fe = fc = None
+    else:
+        fe = fc = None
+
+    m2 = re.search(r"PERIODO LECTURA[:]? *([A-Za-z0-9]+)", text, re.IGNORECASE)
+    per = m2.group(1) if m2 else None
+
+    m3 = re.search(r"Importe total[:]? *(\d+[.,]\d{2})", text, re.IGNORECASE)
+    amt = m3.group(1).replace(',', '.') if m3 else None
+
+    return fe, fc, per, amt
+
+def extract_agua_penilla(text):
+    m1 = re.search(r"Fecha de emisión[:]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})", text, re.IGNORECASE)
+    if m1:
+        raw = m1.group(1)
+        fe = None
+        for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y"):
+            try:
+                fe = datetime.strptime(raw, fmt)
+                break
+            except ValueError:
+                fe = None
+    else:
+        fe = None
+    fc = fe
+
+    m_ant = re.search(r"Lectura anterior[:]?\s*\d+\s+Fecha[:]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})", text, re.IGNORECASE)
+    m_act = re.search(r"Lectura actual[:]?\s*\d+\s+Fecha[:]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})", text, re.IGNORECASE)
+    if m_ant and m_act:
+        ant = m_ant.group(1)
+        act = m_act.group(1)
+        per = f"{ant} a {act}"
+    else:
+        per = None
+
+    m2 = re.search(r"TOTAL A PAGAR[:\s]*([\d]+[.,]\d{2})", text, re.IGNORECASE)
+    amt = m2.group(1).replace(',', '.') if m2 else None
+
+    return fe, fc, per, amt
+
+def extract_wifi(text):
+    m1 = re.search(r"Fecha de emisión[:]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})", text, re.IGNORECASE)
+    fe = None
+    if m1:
+        for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y"):
+            try:
+                fe = datetime.strptime(m1.group(1), fmt)
+                break
+            except ValueError:
+                fe = None
+
+    m2 = re.search(r"Fecha de vencimiento[:]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})", text, re.IGNORECASE)
+    fc = None
+    if m2:
+        for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y"):
+            try:
+                fc = datetime.strptime(m2.group(1), fmt)
+                break
+            except ValueError:
+                fc = None
+
+    m3 = re.search(
+        r"Periodo de consumo[:]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})\s*[-–]\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})",
+        text, re.IGNORECASE
+    )
+    per = f"{m3.group(1)} a {m3.group(2)}" if m3 else None
+
+    m4 = re.search(r"IMPORTE TOTAL A PAGAR[:]?\s*(\d+[.,]\d{2})", text, re.IGNORECASE)
+    amt = m4.group(1).replace(',', '.') if m4 else None
+
+    return fe, fc, per, amt
+
+def extract_agua_esc_mazas(text): return extract_common(text)
+def extract_fallback(text): return extract_common(text)
+
+# =========================
+#  DETECTORES
+# =========================
+def detect_supply(text):
+    u = text.upper()
+    keywords = {'FIBRA': 'WIFI', 'AGUA': 'AGUA', 'LUZ': 'LUZ', 'ELECTRICIDAD': 'LUZ', 'GAS': 'GAS'}
+    first = None
+    for key, supply in keywords.items():
+        idx = u.find(key)
+        if idx != -1 and (first is None or idx < first[0]):
+            first = (idx, supply)
+    return first[1] if first else ''
+
+def detect_floor(text):
+    u = text.upper()
+    u_norm = unicodedata.normalize('NFD', u)
+    u_norm = ''.join(c for c in u_norm if unicodedata.category(c) != 'Mn')
+    direccion_text = ''
+    for line in u_norm.splitlines():
+        if 'DIRECCION' in line:
+            direccion_text = line
+            break
+    for k, v in dict_floor.items():
+        if v in ('TANOS', 'BESAYA'):
+            if direccion_text and k in direccion_text:
+                return v
+        else:
+            if k in u_norm:
+                return v
+    return ''
+
+# =========================
+#  NORMALIZAR PERIODO
+# =========================
+def _normalize_period_short(per_str: str) -> str:
+    if not per_str:
+        return per_str
+    pats = re.findall(r'(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?', per_str)
+    if len(pats) >= 2:
+        (d1, m1, _y1) = pats[0]
+        (d2, m2, _y2) = pats[1]
+        try:
+            d1 = int(d1); m1 = int(m1)
+            d2 = int(d2); m2 = int(m2)
+            return f"{d1:02d}/{m1:02d} a {d2:02d}/{m2:02d}"
+        except:
+            pass
+    return per_str
+
+# =========================
+#  NAVEGACIÓN / WHATSAPP
+# =========================
+def _chrome_executable_candidates():
+    return [p for p in [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+    ] if os.path.isfile(p)]
+
+def _open_in_existing_explorer_tab(folder: str) -> bool:
+    try:
+        if not sys.platform.startswith('win'):
+            try:
+                if sys.platform.startswith('darwin'):
+                    subprocess.Popen(['open', folder])
+                else:
+                    subprocess.Popen(['xdg-open', folder])
+                return True
+            except Exception:
+                return False
+
+        folder_abs = os.path.abspath(folder)
+        if not os.path.isdir(folder_abs):
+            return False
+
+        try:
+            import win32com.client
+            import pythoncom
+            from pathlib import Path
+
+            pythoncom.CoInitialize()
+            shell = win32com.client.Dispatch("Shell.Application")
+            windows = shell.Windows()
+
+            target = None
+            for w in windows:
+                try:
+                    if w and str(getattr(w, "FullName", "")).lower().endswith("explorer.exe"):
+                        target = w
+                except Exception:
+                    continue
+
+            if target:
+                NAV_OPEN_IN_NEWTAB = 0x800
+                uri = Path(folder_abs).as_uri()
+                target.Navigate2(uri, NAV_OPEN_IN_NEWTAB)
+                try:
+                    import ctypes
+                    ctypes.windll.user32.ShowWindow(target.HWND, 5)
+                    ctypes.windll.user32.SetForegroundWindow(target.HWND)
+                except Exception:
+                    pass
+                return True
+        except Exception:
+            pass
+
+        try:
+            subprocess.Popen(['explorer.exe', folder_abs])
+            return True
+        except Exception:
+            try:
+                os.startfile(folder_abs)
+                return True
+            except Exception:
+                return False
+
+    except Exception:
+        return False
+
+def open_in_chrome(url: str):
+    try:
+        if sys.platform.startswith('win'):
+            os.startfile(url)
+            return
+        else:
+            webbrowser.open(url, new=0, autoraise=True)
+            return
+    except Exception:
+        pass
+
+    bins = _chrome_executable_candidates()
+    if bins:
+        try:
+            webbrowser.get(f'"{bins[0]}" %s').open(url)
+            return
+        except Exception:
+            pass
+    webbrowser.open(url, new=2)
+
+def _whatsapp_web_url(phone: str, text: str) -> str:
+    base_url = "https://web.whatsapp.com/send"
+    params = {"phone": phone.replace("+", ""), "text": text}
+    return base_url + "?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+
+def _sanitize_phone(num: str) -> str:
+    digits = ''.join(ch for ch in num if ch.isdigit())
+    if num.strip().startswith('+'):
+        return '+' + digits
+    if len(digits) == 9:
+        return '+34' + digits
+    if len(digits) >= 10:
+        return '+' + digits
+    return '+' + digits
+
+def get_contact_for_floor(floor: str):
+    if not floor:
+        return None, None
+    c = CONTACTS.get(floor.upper())
+    if not c:
+        return None, None
+    name, phone = c
+    return name, _sanitize_phone(phone)
+
+def _build_whatsapp_message():
+    sup = (data.get('sup') or '').upper()
+    floor = data.get('floor') or ''
+    name, _ = get_contact_for_floor(floor)
+    if name:
+        return f"Buenos días {name}, te envío la factura de {sup} de este mes"
+    return f"Buenos días, te envío la factura de {sup} de este mes"
+
+def _refresh_wa_message():
+    wa_msg_text.delete('1.0', tk.END)
+    wa_msg_text.insert('1.0', _build_whatsapp_message())
+
+# --- ¡IMPORTANTE! Definir send_whatsapp ANTES de crear el botón ---
+def send_whatsapp():
+    phone_raw = wa_phone_var.get().strip()
+    msg = wa_msg_text.get('1.0', tk.END).strip()
+    if not phone_raw:
+        wa_status.config(text="Introduce un teléfono.", fg="red"); return
+    if not msg:
+        wa_status.config(text="El mensaje está vacío.", fg="red"); return
+
+    phone = _sanitize_phone(phone_raw)
+    if len(phone) < 7:
+        wa_status.config(text="Teléfono no válido.", fg="red"); return
+
+    open_current_pdf_folder()
+    url = _whatsapp_web_url(phone, msg)
+    open_in_chrome(url)
+    wa_status.config(text=f"Abrí la carpeta del PDF y estoy abriendo WhatsApp Web en tu Chrome para {phone}…", fg="green")
+
+# =========================
+#  EXCEL
+# =========================
+def browse_excel():
+    initial_dir = os.path.dirname(DEFAULT_EXCEL_FILE)
+    if not os.path.isdir(initial_dir):
+        initial_dir = None
+    path = filedialog.askopenfilename(
+        filetypes=[("Excel files", "*.xlsx *.xlsm *.xltx *.xltm"), ("Todos", "*.*")],
+        initialdir=initial_dir
+    )
+    if path:
+        excel_file_var.set(path)
+        status_excel.config(text='')
+        status_excel_open.config(text='')
+
+def open_excel():
+    excel_path = excel_file_var.get().strip() or DEFAULT_EXCEL_FILE
+    if not os.path.isfile(excel_path):
+        status_excel_open.config(text=f"No se encuentra el Excel:\n{excel_path}")
+        return
+    try:
+        os.startfile(excel_path)
+        status_excel_open.config(text=f"Abierto en Excel: {excel_path}")
+    except AttributeError:
+        try:
+            subprocess.Popen(['cmd', '/c', 'start', '', excel_path], shell=True)
+            status_excel_open.config(text=f"Abierto en Excel: {excel_path}")
+        except Exception as e:
+            status_excel_open.config(text=f"No pude abrir en Excel ({e}).")
+    except Exception as e:
+        status_excel_open.config(text=f"No pude abrir en Excel ({e}).")
+
+def write_excel():
+    d = data
+    excel_path = excel_file_var.get().strip() or DEFAULT_EXCEL_FILE
+
+    required = ['floor', 'sup', 'mes_cargo', 'dia_cargo', 'per', 'amt']
+    missing = [k for k in required if not d.get(k)]
+    if missing:
+        status_excel.config(text=f"Faltan datos: {', '.join(missing)}")
+        return
+    if not os.path.isfile(excel_path):
+        status_excel.config(text=f"No se encuentra el Excel:\n{excel_path}")
+        return
+
+    try:
+        wb = load_workbook(filename=excel_path)
+    except Exception as e:
+        status_excel.config(text=f"No se pudo abrir el Excel: {e}")
+        return
+
+    piso = d['floor']
+    if piso not in wb.sheetnames:
+        status_excel.config(text=f"Hoja no encontrada: {piso}")
+        return
+    ws = wb[piso]
+
+    sup = str(d['sup']).strip().upper()
+    row_idx = None
+    for row in ws.iter_rows(min_row=1, max_col=1):
+        c = row[0]
+        if c.value and str(c.value).strip().upper() == sup:
+            row_idx = c.row
+            break
+    if row_idx is None:
+        status_excel.config(text=f"Suministro no encontrado en columna A: {sup}")
+        return
+
+    mes_header = str(d['mes_cargo']).strip().upper()
+    col_base = None
+    for col in range(1, ws.max_column + 1):
+        cell = ws.cell(row=1, column=col)
+        if cell.value and str(cell.value).strip().upper() == mes_header:
+            col_base = col
+            break
+    if col_base is None:
+        status_excel.config(text=f"Mes no encontrado en fila 1: {mes_header}")
+        return
+
+    periodo_a_escribir = _normalize_period_short(d.get('per'))
+
+    try:
+        dia_val = int(d['dia_cargo'])
+    except:
+        try:
+            dia_val = float(str(d['dia_cargo']).replace(',', '.'))
+        except:
+            dia_val = d['dia_cargo']
+
+    try:
+        imp_val = float(str(d['amt']).replace(',', '.'))
+    except:
+        imp_val = d['amt']
+
+    specs = [(dia_val, 0), (periodo_a_escribir, 1), (imp_val, 2)]
+    for val, offset in specs:
+        ccol = col_base + offset
+        cell = ws.cell(row=row_idx, column=ccol)
+        fmt = cell.number_format
+        cell.value = val
+        cell.number_format = fmt
+
+    try:
+        wb.save(filename=excel_path)
+        status_excel.config(text=f"OK → Hoja '{piso}', fila {row_idx}, cols {get_column_letter(col_base)}:{get_column_letter(col_base+2)}")
+    except PermissionError:
+        alt = os.path.splitext(excel_path)[0] + "_mod.xlsx"
+        wb.save(filename=alt)
+        status_excel.config(text=f"Excel abierto. Guardado como:\n{alt}")
+    except Exception as e:
+        status_excel.config(text=f"Error al guardar: {e}")
+
+# =========================
+#  ABRIR CARPETA DEL PDF ACTUAL
+# =========================
+def open_current_pdf_folder():
+    path = data.get('path')
+    if not path:
+        set_status("No hay PDF cargado para abrir su carpeta.")
+        return
+    folder = os.path.dirname(path)
+    if not os.path.isdir(folder):
+        set_status(f"No encuentro la carpeta: {folder}")
+        return
+
+    ok = _open_in_existing_explorer_tab(folder)
+    if ok:
+        set_status(f"Abrí la carpeta (pestaña nueva, sin cerrar ninguna): {folder}")
+    else:
+        set_status(f"No pude abrir la carpeta: {folder}")
+
+# =========================
+#  UI: PDF / EXTRACCIÓN / RENAME
+# =========================
+def select_file():
+    path = filedialog.askopenfilename(
+        initialdir=os.path.join(os.path.expanduser('~'), 'Downloads'),
+        filetypes=[('PDF','*.pdf')]
+    )
+    if not path:
+        return
+    data['path'] = path
+    pdf_status.config(text=path)
+
+    text = extract_text(path)
+    sup = detect_supply(text)
+    floor = detect_floor(text)
+
+    if sup == 'WIFI':
+        func = extract_wifi
+    else:
+        func = {
+            ('LUZ', None): extract_luz,
+            ('GAS', 'Compartido'): extract_gas_compartido,
+            ('GAS', 'TRETO'): extract_gas_treto,
+            ('AGUA', 'TANOS'): extract_agua_tb,
+            ('AGUA', 'BESAYA'): extract_agua_tb,
+            ('AGUA', 'TRETO'): extract_agua_treto,
+            ('AGUA', 'LA PENILLA'): extract_agua_penilla,
+            ('WIFI', None): extract_wifi
+        }.get((sup, floor), extract_fallback)
+
+    fe, fc, per, amt = func(text)
+    per_display = _normalize_period_short(per) if per else None
+
+    today = date.today()
+    mes_actual = months[today.month].capitalize()
+    fecha_actual = f"{today.day} de {mes_actual} de {today.year}"
+    fecha_emision = f"{fe.day} de {months[fe.month].capitalize()} de {fe.year}" if fe else ''
+
+    if fc:
+        mes_num = f"{fc.month:02d}"
+        raw_name = months[fc.month].upper()
+        mes_cargo = ''.join(c for c in unicodedata.normalize('NFD', raw_name) if unicodedata.category(c) != 'Mn')
+        month_name = months[fc.month].capitalize()
+        fecha_cargo = f"{fc.day} de {month_name} de {fc.year}"
+        dia_cargo = fc.day
+    else:
+        mes_num = mes_cargo = fecha_cargo = dia_cargo = ''
+
+    # === ACTUALIZAR DATA (para renombrar y escribir excel) ===
+    data.update({
+        'today': today,
+        'mn': mes_num,              # mes numérico (MM) para nombre archivo
+        'mes_cargo': mes_cargo,     # MES EN LETRAS MAYUS sin tilde
+        'sup': sup or '',
+        'floor': floor or '',
+        'per': per_display or '',
+        'amt': amt or '',
+        'fecha_emision': fecha_emision or '',
+        'fecha_cargo': fecha_cargo or '',
+        'dia_cargo': dia_cargo if dia_cargo != '' else ''
+    })
+
+    # === Rellenar sección "Detalles de la factura" ===
+    fecha_actual_var.set(fecha_actual)
+    fecha_emision_var.set(fecha_emision)
+    fecha_cargo_var.set(fecha_cargo)
+    mes_num_var.set(mes_num)
+
+    piso_var.set(floor or '')
+    suministro_var.set((sup or ''))
+    dia_cargo_var.set(dia_cargo if dia_cargo != '' else '')
+    mes_cargo_var.set(mes_cargo or '')
+    periodo_var.set(per_display or '')
+    importe_var.set(amt or '')
+
+    btn_ren.config(state='normal')
+    set_status('')
+    _prefill_whatsapp_from_floor()
+
+def rename_file():
+    rutas = {
+        ('TANOS', 'LUZ'): r"G:\Mi unidad\01 TANOS 208\01 FACTURAS SUMINISTROS TANOS\Luz",
+        ('TANOS', 'GAS'): r"G:\Mi unidad\01 TANOS 208\01 FACTURAS SUMINISTROS TANOS\Gas",
+        ('TANOS', 'AGUA'): r"G:\Mi unidad\01 TANOS 208\01 FACTURAS SUMINISTROS TANOS\Agua",
+        ('BESAYA', 'LUZ'): r"G:\Mi unidad\02 BESAYA36\01 FACTURAS SUMINISTROS BESAYA\Luz",
+        ('BESAYA', 'GAS'): r"G:\Mi unidad\02 BESAYA36\01 FACTURAS SUMINISTROS BESAYA\Gas",
+        ('BESAYA', 'AGUA'): r"G:\Mi unidad\02 BESAYA36\01 FACTURAS SUMINISTROS BESAYA\Agua",
+        ('TRETO', 'LUZ'): r"G:\Mi unidad\03 TRETO\01 FACTURAS SUMINISTROS TRETO\Luz",
+        ('TRETO', 'GAS'): r"G:\Mi unidad\03 TRETO\01 FACTURAS SUMINISTROS TRETO\Gas",
+        ('TRETO', 'AGUA'): r"G:\Mi unidad\03 TRETO\01 FACTURAS SUMINISTROS TRETO\Agua",
+        ('LA PENILLA', 'LUZ'): r"G:\Mi unidad\04 LAPENILLA\01 FACTURAS SUMUNISTROS LaPenilla\Luz",
+        ('LA PENILLA', 'GAS'): r"G:\Mi unidad\04 LAPENILLA\01 FACTURAS SUMUNISTROS LaPenilla\Gas",
+        ('LA PENILLA', 'AGUA'): r"G:\Mi unidad\04 LAPENILLA\01 FACTURAS SUMUNISTROS LaPenilla\Agua",
+        ('ESCANDON', 'LUZ'): r"G:\Mi unidad\05 ESCANDON\01 FACTURAS SUMUNISTROS ESCANDON\01 Facturas LUZ",
+        ('ESCANDON', 'GAS'): r"G:\Mi unidad\05 ESCANDON\01 FACTURAS SUMUNISTROS ESCANDON\02 Facturas GAS",
+        ('ESCANDON', 'AGUA'): r"G:\Mi unidad\05 ESCANDON\01 FACTURAS SUMUNISTROS ESCANDON\03 Facturas AGUA",
+        ('ESCANDON', 'WIFI'): r"G:\Mi unidad\05 ESCANDON\01 FACTURAS SUMUNISTROS ESCANDON\00 FACTURAS WIFI",
+        ('MAZAS', 'LUZ'): r"G:\Mi unidad\06 MAZAS\01 FACTURAS SUMUNISTROS MAZAS\01 Facturas LUZ",
+        ('MAZAS', 'AGUA'): r"G:\Mi unidad\06 MAZAS\01 FACTURAS SUMUNISTROS MAZAS\02 Facturas AGUA",
+    }
+    d = data
+    if not d.get('path'):
+        set_status("No hay PDF seleccionado.")
+        return
+
+    safe = d['per'].replace('/', '-') if d.get('per') else ''
+    # Dos espacios antes del importe (igual que el original)
+    new = f"{d['today'].year} {d['mn']} {d['sup']} {d['floor']} {safe}  {d['amt']}.pdf"
+    try:
+        destino = rutas.get((d['floor'], d['sup']), r"G:\Mi unidad\00 Personal\Temp")
+        os.makedirs(destino, exist_ok=True)
+        origen = d['path']
+        dir_origen = os.path.dirname(origen)
+        temp_renamed = os.path.join(dir_origen, new)
+        os.rename(origen, temp_renamed)
+        nuevo_destino = os.path.join(destino, new)
+        shutil.move(temp_renamed, nuevo_destino)
+        data['path'] = nuevo_destino
+        set_status(f"Archivo renombrado y movido a: {nuevo_destino}")
+    except Exception as e:
+        set_status(f"Error renombrando: {e}")
+
+# =========================
+#  PREFILL/SELECTOR CONTACTO
+# =========================
+def _prefill_whatsapp_from_floor():
+    floor = data.get('floor')
+    name, phone = get_contact_for_floor(floor)
+    if name:
+        combo_contact.set(f"{name} ({floor})")
+        wa_phone_var.set(phone)
+    else:
+        combo_contact.set("Otro...")
+    _refresh_wa_message()
+
+def on_contact_selected(event=None):
+    sel = combo_contact.get().strip()
+    if sel == "Otro..." or not sel:
+        _refresh_wa_message()
+        return
+    try:
+        name = sel.split(' (', 1)[0]
+        for f, (n, p) in CONTACTS.items():
+            if n == name:
+                wa_phone_var.set(_sanitize_phone(p))
+                break
+        sup = (data.get('sup') or '').upper()
+        wa_msg_text.delete('1.0', tk.END)
+        wa_msg_text.insert('1.0', f"Buenos días {name}, te envío la factura de {sup} de este mes")
+    except Exception:
+        _refresh_wa_message()
+
+# =========================
+#  UI GLOBAL (con sección "Detalles de la factura")
+# =========================
+root = tk.Tk()
+root.title('Procesar Factura')
+maximize_and_center(root, min_w=1200, min_h=800)
+
+BTN_W = 22  # mismo tamaño para botones comparables
+
+root.grid_rowconfigure(0, weight=1)
+root.grid_columnconfigure(0, weight=1)
+
+container = tk.Frame(root, padx=14, pady=12)
+container.grid(row=0, column=0, sticky='nsew')
+container.grid_columnconfigure(0, weight=1)
+
+# --- Fila A (PDF): botón Seleccionar PDF y debajo Abrir carpeta; a la derecha salida (Label) ---
+pdf_bar = tk.Frame(container)
+pdf_bar.grid(row=0, column=0, sticky='ew', pady=(0,8))
+pdf_bar.grid_columnconfigure(1, weight=1)
+
+btn_sel_pdf = tk.Button(pdf_bar, text='Seleccionar PDF', command=select_file, width=BTN_W, padx=10)
+btn_sel_pdf.grid(row=0, column=0, sticky='nw')
+
+btn_open_pdf_folder = tk.Button(pdf_bar, text='Abrir carpeta del PDF', command=open_current_pdf_folder, width=BTN_W, padx=10)
+btn_open_pdf_folder.grid(row=1, column=0, sticky='nw', pady=(6,0))
+
+pdf_status = tk.Label(pdf_bar, text='', anchor='w', justify='left', fg='blue')
+pdf_status.grid(row=0, column=1, rowspan=2, sticky='ew', padx=(12,0))
+
+# ============ SECCIÓN: DETALLES DE LA FACTURA ============
+details_section = tk.LabelFrame(container, text="Detalles de la factura")
+details_section.grid(row=1, column=0, sticky='ew', pady=(4,10))
+details_section.grid_columnconfigure(0, weight=1)
+
+# Variables
+fecha_actual_var  = tk.StringVar(value='')
+fecha_emision_var = tk.StringVar(value='')
+fecha_cargo_var   = tk.StringVar(value='')
+mes_num_var       = tk.StringVar(value='')
+piso_var          = tk.StringVar(value='')
+suministro_var    = tk.StringVar(value='')
+dia_cargo_var     = tk.StringVar(value='')
+mes_cargo_var     = tk.StringVar(value='')
+periodo_var       = tk.StringVar(value='')
+importe_var       = tk.StringVar(value='')
+
+# Bloque Fechas
+lf_dates = tk.LabelFrame(details_section, text="Fechas")
+lf_dates.grid(row=0, column=0, sticky='ew', padx=(0,0), pady=(6,6))
+lf_dates.grid_columnconfigure(0, weight=0)
+lf_dates.grid_columnconfigure(1, weight=1)
+
+tk.Label(lf_dates, text="Fecha actual:").grid(row=0, column=0, sticky='w', pady=(4,2), padx=(8,6))
+tk.Label(lf_dates, textvariable=fecha_actual_var).grid(row=0, column=1, sticky='w', pady=(4,2))
+
+tk.Label(lf_dates, text="Fecha de emisión:").grid(row=1, column=0, sticky='w', pady=2, padx=(8,6))
+tk.Label(lf_dates, textvariable=fecha_emision_var).grid(row=1, column=1, sticky='w', pady=2)
+
+tk.Label(lf_dates, text="Fecha de cargo:").grid(row=2, column=0, sticky='w', pady=2, padx=(8,6))
+tk.Label(lf_dates, textvariable=fecha_cargo_var).grid(row=2, column=1, sticky='w', pady=2)
+
+tk.Label(lf_dates, text="Mes num:").grid(row=3, column=0, sticky='w', pady=(2,6), padx=(8,6))
+tk.Label(lf_dates, textvariable=mes_num_var).grid(row=3, column=1, sticky='w', pady=(2,6))
+
+# Bloque Detalle
+lf_detail = tk.LabelFrame(details_section, text="Detalle")
+lf_detail.grid(row=1, column=0, sticky='ew', padx=(0,0), pady=(0,6))
+lf_detail.grid_columnconfigure(0, weight=0)
+lf_detail.grid_columnconfigure(1, weight=1)
+
+tk.Label(lf_detail, text="Piso:").grid(row=0, column=0, sticky='w', pady=(4,2), padx=(8,6))
+tk.Label(lf_detail, textvariable=piso_var).grid(row=0, column=1, sticky='w', pady=(4,2))
+
+tk.Label(lf_detail, text="Suministro:").grid(row=1, column=0, sticky='w', pady=2, padx=(8,6))
+tk.Label(lf_detail, textvariable=suministro_var).grid(row=1, column=1, sticky='w', pady=2)
+
+tk.Label(lf_detail, text="Día cargo:").grid(row=2, column=0, sticky='w', pady=2, padx=(8,6))
+tk.Label(lf_detail, textvariable=dia_cargo_var).grid(row=2, column=1, sticky='w', pady=2)
+
+tk.Label(lf_detail, text="Mes cargo:").grid(row=3, column=0, sticky='w', pady=2, padx=(8,6))
+tk.Label(lf_detail, textvariable=mes_cargo_var).grid(row=3, column=1, sticky='w', pady=2)
+
+tk.Label(lf_detail, text="Periodo:").grid(row=4, column=0, sticky='w', pady=2, padx=(8,6))
+tk.Label(lf_detail, textvariable=periodo_var).grid(row=4, column=1, sticky='w', pady=2)
+
+tk.Label(lf_detail, text="Importe:").grid(row=5, column=0, sticky='w', pady=(2,6), padx=(8,6))
+tk.Label(lf_detail, textvariable=importe_var).grid(row=5, column=1, sticky='w', pady=(2,6))
+
+# --- Fila C (Renombrar y mover) ---
+action_bar = tk.Frame(container)
+action_bar.grid(row=2, column=0, sticky='ew', pady=(0,6))
+action_bar.grid_columnconfigure(1, weight=1)
+
+btn_ren = tk.Button(action_bar, text='Renombrar y mover archivo', state='disabled', command=rename_file, width=BTN_W, padx=10)
+btn_ren.grid(row=0, column=0, sticky='w')
+
+status_ren = tk.Label(action_bar, text='', anchor='w', justify='left', fg='blue')
+status_ren.grid(row=0, column=1, sticky='ew', padx=(12,0))
+
+def set_status(msg: str):
+    status_ren.config(text=msg)
+
+# --- Fila D (Excel) ---
+excel_block = tk.Frame(container)
+excel_block.grid(row=3, column=0, sticky='ew', pady=(0,10))
+excel_block.grid_columnconfigure(1, weight=1)
+
+btn_browse_excel = tk.Button(excel_block, text='Seleccionar Excel', command=browse_excel, width=BTN_W, padx=10)
+btn_browse_excel.grid(row=0, column=0, sticky='w')
+
+excel_file_var = tk.StringVar(value=DEFAULT_EXCEL_FILE)
+excel_entry = tk.Entry(excel_block, textvariable=excel_file_var)
+excel_entry.grid(row=0, column=1, sticky='ew', padx=(10,0))
+
+btn_excel = tk.Button(excel_block, text='Escribir excel', command=write_excel, width=BTN_W, padx=10)
+btn_excel.grid(row=1, column=0, sticky='w', pady=(8,0))
+
+status_excel = tk.Label(excel_block, text='', anchor='w', justify='left', fg='blue')
+status_excel.grid(row=1, column=1, sticky='ew', padx=(10,0), pady=(8,0))
+
+btn_open_excel = tk.Button(excel_block, text='Abrir Excel', command=open_excel, width=BTN_W, padx=10)
+btn_open_excel.grid(row=2, column=0, sticky='w', pady=(8,0))
+
+status_excel_open = tk.Label(excel_block, text='(Se abrirá en Excel)', anchor='w', justify='left', fg='green')
+status_excel_open.grid(row=2, column=1, sticky='ew', padx=(10,0), pady=(8,0))
+
+# --- Fila E (WhatsApp) ---
+wa_block = tk.LabelFrame(container, text="WhatsApp (Chrome · Web)")
+wa_block.grid(row=4, column=0, sticky='ew', pady=(6,10))
+wa_block.grid_columnconfigure(1, weight=1)
+
+tk.Label(wa_block, text='Contacto:').grid(row=0, column=0, sticky='w')
+contact_var = tk.StringVar()
+combo_contact = ttk.Combobox(wa_block, textvariable=contact_var, values=CONTACTS_LIST, state="readonly", width=30)
+combo_contact.grid(row=0, column=1, sticky='w', padx=(10,0))
+combo_contact.bind('<<ComboboxSelected>>', on_contact_selected)
+
+tk.Label(wa_block, text='Teléfono:').grid(row=1, column=0, sticky='w', pady=(6,0))
+wa_phone_var = tk.StringVar()
+wa_phone_entry = tk.Entry(wa_block, textvariable=wa_phone_var)
+wa_phone_entry.grid(row=1, column=1, sticky='ew', padx=(10,0), pady=(6,0))
+
+tk.Label(wa_block, text='Mensaje:').grid(row=2, column=0, sticky='nw', pady=(6,0))
+wa_msg_text = scrolledtext.ScrolledText(wa_block, width=98, height=4)
+wa_msg_text.grid(row=2, column=1, sticky='ew', pady=(6,0))
+
+wa_auto_attach_var = tk.BooleanVar(value=False)
+wa_auto_attach_chk = tk.Checkbutton(
+    wa_block,
+    text="Adjuntar PDF automáticamente (obsoleto: no se usa)",
+    variable=wa_auto_attach_var
+)
+wa_auto_attach_chk.grid(row=3, column=1, sticky='w', pady=(6,0))
+wa_auto_attach_chk.configure(state='disabled')
+
+btn_wa = tk.Button(wa_block, text='Abrir chat en WhatsApp', command=send_whatsapp, width=BTN_W, padx=10)
+btn_wa.grid(row=4, column=1, sticky='w', pady=(8,0))
+
+wa_status = tk.Label(wa_block, text='', anchor='w', justify='left')
+wa_status.grid(row=5, column=1, sticky='ew', padx=(10,0), pady=(8,0))
+
+# --- Fila F (Salir) ---
+bottom_bar = tk.Frame(container)
+bottom_bar.grid(row=5, column=0, sticky='ew', pady=(6,0))
+bottom_bar.grid_columnconfigure(0, weight=1)
+btn_exit = tk.Button(bottom_bar, text='Salir', command=root.destroy, width=BTN_W)
+btn_exit.grid(row=0, column=0, pady=(8,2))
+
+# Prefijos al arrancar
+def on_startup():
+    combo_contact.set("Otro...")
+    wa_msg_text.delete('1.0', tk.END)
+    wa_msg_text.insert('1.0', "Buenos días, te envío la factura de este mes")
+    wa_auto_attach_var.set(False)
+
+root.after(100, on_startup)
+root.mainloop()
